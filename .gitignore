@@ -1,0 +1,11 @@
+/config.env
+/config.env.*
+/.cache/
+/dist/
+*.o
+*.log
+*.out
+*.tar
+*.tar.gz
+*.tar.xz
+/lkm/sukisu-pd2157/out/

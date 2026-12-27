@@ -1,0 +1,46 @@
+# NOTICE
+
+本仓库包含第三方 GhostLock 源码的派生版本，按 Apache License 2.0 分发。
+项目新增的部署脚本、Android root 命令通道、chroot 管理脚本和 PD2157
+目标整合也以同一许可证发布。
+
+## 上游
+
+`exploit/src/` 派生自：
+
+- **yijiacloud/ghostlock-cve-2026-43499-4.19-k40** — https://github.com/yijiacloud/ghostlock-cve-2026-43499-4.19-k40
+  （定版 commit `7bc47b6`，Apache-2.0）
+
+本地改动来自 PD2118C 4.19.152 适配，并新增或调整了 PD2157 9.8.1 目标常量、
+`perf_task.c`、失败后 park 的长休眠路径以及多轮写入辅助逻辑。
+PD2157 常量集中在
+`exploit/src/targets/vivo-pd2157-9.8.1/target.h`。
+
+## 方法参考
+
+以下实现仅用于方法学对照，未作为本仓库目标常量的直接来源：
+
+- **XiaoBaiLovesStirring/ghostlock-k419-adapter** — 同为 `4.19.152` 内核字符串，但
+  `target.h` 中大量字段为 `0ULL`，且 `prepare_pselect_fdsets()` 用的是 6.x 的
+  `struct rt_waiter_node` 布局，直接套用会让字段错位。本仓库的结构偏移全部由本机反汇编独立推导。
+- **JoinChang/ghostlock-oneplus** — 6.6 / 6.12 OPLUS 上的写原语结构参考。
+
+`lkm/sukisu-pd2157/` 派生自：
+
+- **SukiSU-Nova/SukiSU-Nova** — https://github.com/SukiSU-Nova/SukiSU-Nova
+  （v3.0.0 内核源码，GPL-2.0；许可全文见
+  `lkm/sukisu-pd2157/LICENSE.sukisu`）。
+
+本地改动集中于 4.19 API 兼容、旧版 syscall/SELinux 路径、单次 staged 初始化以及
+vendor 内核缺失的 Manager `setresuid` 回调。
+
+## 结论范围
+
+`docs/VERIFICATION.md` 只保留稳定的设备内验收结果。KASLR slide、victim
+地址、permissive-map node 等 boot 级数据由运行时重新取得，不写死在仓库中。
+
+## 不含
+
+- 厂商固件、`boot.elf`、完整设备符号表（构建时从设备另行提取）
+- 设备序列号、IMEI、私钥等标识信息
+- 任何持久化手段（本仓库不包含 boot 层修改、fsync 到分区的写操作或重启指令）
