@@ -318,6 +318,8 @@ int __init kernelsu_init(void)
 #endif
 #endif
     KSTEP(44);
+    if (stop_at >= 150 && stop_at <= 154)
+        ksu_init_mark(stop_at);
     return 0;
 }
 

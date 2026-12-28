@@ -62,18 +62,22 @@ normal chroot user could log in and use passwordless sudo.
 
 ## SukiSU Nova LKM and Manager
 
-After staging the matched 4.19 LKM through stage 44, `/proc/modules` remained
+After staging the matched 4.19 LKM through stage 154, `/proc/modules` remained
 `kernelsu ... Live`, SELinux remained Enforcing, and the device boot ID did not
-change. `com.sukisu.nova` (UID 10007) held one `anon_inode:[ksu_driver]`; all
-threads reported `Seccomp: 0`. Three consecutive force-stop and launcher-start
-cycles passed, and each Manager launch created a UID 0 `u:r:kernel:s0` root
-service. The live Manager UI showed `工作中`, `Built-in`, `越狱模式`, and version
-`30000-6` (screenshot: `docs/images/ksu-manager-working.png`).
+change. The policy log reports all five minimal Binder rule pairs applied.
+`com.sukisu.nova` (UID 10007) held one `anon_inode:[ksu_driver]`; all threads
+reported `Seccomp: 0`. Three consecutive force-stop and launcher-start cycles
+passed. The Manager home and Superuser pages both loaded; the Superuser page
+showed `已授权 1 / 35 个应用`. Logcat had no `FAILED BINDER TRANSACTION` or
+`DeadSystemException`, `/proc/kmsg` had no `BR_FAILED_REPLY`, and the root
+service completed package queries for users 0, 666, and 999.
 
-The final module is 420,592 bytes with SHA-256
-`77e455d1385a676d0abfc63d6a9f71254422af64a792fc8e7853638d9ce7a860`; all 169
-imported symbols matched the 12,787 exports from the device kernel. KPM is off
-in this build, so the Manager's KPM ioctl returns `EOPNOTSUPP`.
+The final module is 426,008 bytes with SHA-256
+`fb63924fff5d4d1ca9101702a8c893dec17ae0d058cd957e227c0f2454d2cc76`; all 169
+imported symbols matched the 12,787 exports from the device kernel. A real
+Termux-domain `ksu-su` passed 10/10 calls with UID 0 and `u:r:kernel:s0`; the
+Termux Ubuntu entry passed 3/3 calls. KPM is off in this build, so the
+Manager's KPM ioctl returns `EOPNOTSUPP`.
 
 ## Chroot GPU checks
 
@@ -207,7 +211,8 @@ These are observations on this kernel, not latency or memory guarantees.
 
 ## Known boundary
 
-Minimal module loads from the kernel-domain root process still caused a hard
-reset (`HARD+CBL/PS_HOLD/NONE`). The exact module-loader incompatibility remains
-unresolved, so this project uses the socket command channel instead of
-KernelSU/APatch/Magisk LKM integration.
+Earlier ad-hoc module builds from the kernel-domain root process caused a hard
+reset (`HARD+CBL/PS_HOLD/NONE`). The matched SukiSU-Nova build, device ABI
+header, and stage-154 policy path now load cleanly and remain boot-scoped. Do
+not unload the module before a reboot: the partially initialized vendor unload
+path has not been proven safe.

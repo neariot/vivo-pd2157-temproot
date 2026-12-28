@@ -36,5 +36,7 @@ echo "root_daemons=${root_count:-0}"
 ps -A -o USER,PID,PPID,LABEL,NAME 2>/dev/null | \
     grep -E 'sukisu|^USER' || true
 
-[ "$sec" = "0" ] && [ "$bad" -eq 0 ] && [ "${fd_count:-0}" -ge 1 ] && \
-    [ "${root_count:-0}" -ge 1 ]
+# The root service performs the startup queries and exits after each helper
+# invocation, so root_daemons is snapshot-dependent and informational.  The
+# stable readiness markers are the cleared seccomp filters and ksu_driver FD.
+[ "$sec" = "0" ] && [ "$bad" -eq 0 ] && [ "${fd_count:-0}" -ge 1 ]

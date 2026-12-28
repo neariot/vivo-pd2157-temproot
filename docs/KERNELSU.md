@@ -2,26 +2,44 @@
 
 ## Verified state
 
-On 2026-12-27 the PD2157 chain reached a stable Manager interface without
+On 2026-12-28 the PD2157 chain reached a stable Manager interface without
 flashing a partition:
 
 - device: vivo V2157A / PD2157, PD2157_A_9.8.1, Linux 4.19.152-perf+;
 - SELinux: Enforcing;
-- kernel module: `kernelsu` state `Live`, `init_stage=44`, `stop_at=44`;
+- kernel module: `kernelsu` state `Live`, `init_stage=154`, `stop_at=154`;
 - Manager package: `com.sukisu.nova`, UID 10007;
 - Manager UI: `工作中`, `Built-in`, `越狱模式`, version `30000-6`;
+- the Superuser page loads normally and displays `已授权 1 / 35 个应用`;
 - Manager threads: `Seccomp: 0`; one `anon_inode:[ksu_driver]`;
-- three consecutive force-stop/natural-launch cycles passed;
-- the Manager's root service ran as UID 0 with `u:r:kernel:s0`;
+- the current module passed three consecutive force-stop/natural-launch cycles;
+- the short-lived Manager root service runs as UID 0 with `u:r:kernel:s0`;
+- the KsuService package query succeeds for users 0, 666, and 999
+  (`getPackages: 423`);
+- logcat contains no `FAILED BINDER TRANSACTION`/`DeadSystemException`, and
+  `/proc/kmsg` contains no `BR_FAILED_REPLY` or permission failure;
+- real Termux `ksu-su` passed 10/10 calls with `uid=0` and
+  `u:r:kernel:s0`, and the Termux Ubuntu entry passed 3/3 calls;
 - KsuCli consistently returned `install result: true`;
-- module SHA-256:
-  `77e455d1385a676d0abfc63d6a9f71254422af64a792fc8e7853638d9ce7a860`;
+- running module SHA-256:
+  `fb63924fff5d4d1ca9101702a8c893dec17ae0d058cd957e227c0f2454d2cc76`;
 - 169 imported symbols resolved against 12,787 exports from the device kernel.
 
 ![SukiSU Nova working](images/ksu-manager-working.png)
 
+![SukiSU Nova Superuser page](images/ksu-superuser-page.png)
+
+![Termux ksu-su](images/termux-su.png)
+
 This remains boot-scoped temporary root.  No partition was flashed and no
 persistent boot image was produced.
+
+The current boot proves that the Manager UI and Superuser page no longer hang.
+It also closes the secondary package-query failure seen with the first
+single-rule module (`FAILED BINDER TRANSACTION` /
+`DeadSystemException`): the vendor policy lacked `kernel -> system_server`
+and ServiceManager Binder permission.  The five-rule module now completes all
+three user package queries and loads the full application list.
 
 ## Why a custom LKM was necessary
 
@@ -48,6 +66,28 @@ Read-only parameters for verification:
 - `dbg_setresuid_count`
 - `dbg_manager_setresuid`
 - `dbg_last_setresuid`
+
+### 4.19 SELinux policy insertion
+
+The first policy fix added `untrusted_app -> kernel binder { call transfer }`,
+but an old compatibility path read the staged avtab node from bucket 0.  On
+the PD2157 policy the real bucket is selected by the kernel's MurmurHash3
+`avtab_hash()` and is not bucket 0.  The override now walks all
+`te_avtab.nslot` buckets, requires exactly one staged rule per call, validates
+the source/target/class/`AVTAB_ALLOWED` mask, and increments
+`selinux_ss.latest_granting` so stage 154 invalidates the AVC cache.
+
+The current build calls that validated inserter for these Binder rule pairs:
+
+- `untrusted_app -> kernel`;
+- `kernel -> system_server` and `system_server -> kernel`;
+- `kernel -> servicemanager` and `servicemanager -> kernel`.
+
+Each pair receives only `call` and `transfer`.  This keeps SELinux enforcing
+and avoids the larger full-policy pass that stalled on this vendor image.  The
+live kernel log for the 2026-12-28 boot reports `applied 5/5 rules`; the
+`servicemanager -> kernel` pair is logged as `updated` because it augments an
+existing node, while the other four are `inserted`.
 
 ## Build
 
@@ -84,19 +124,21 @@ First rebuild the GhostLock root channel with `scripts/redo_chain.sh`.
 Then inspect the boot-derived addresses without changing the device:
 
 ```bash
-bash lkm/sukisu-pd2157/reload_after_reboot.sh 44 lkm/sukisu-pd2157/kernelsu-pd2157.ko --dry-run
+bash lkm/sukisu-pd2157/reload_after_reboot.sh 154 lkm/sukisu-pd2157/kernelsu-pd2157.ko --dry-run
 ```
 
 Load the staged module:
 
 ```bash
-bash lkm/sukisu-pd2157/reload_after_reboot.sh 44 lkm/sukisu-pd2157/kernelsu-pd2157.ko
+bash lkm/sukisu-pd2157/reload_after_reboot.sh 154 lkm/sukisu-pd2157/kernelsu-pd2157.ko
 ```
 
 The helper computes `kln` and `sys_call_table` from the current `perf_slide`,
 uploads the module with an ADB transport defined by `config.env`, verifies its
 SHA-256, loads it through `rootc`, and confirms that the boot ID did not change,
-`init_stage=44`, and `/proc/modules` reports `Live`.
+`init_stage=154`, and `/proc/modules` reports `Live`.  The expansion-sensitive
+`insmod` result check runs from a device-side file through `rootc -f`; this
+avoids the win-wb PowerShell shell expanding `$?` before it reaches Android.
 
 It never reboots and never calls `rmmod`.  If `kernelsu` is already loaded, it
 fails without trying to unload it because unload on the partially initialized
@@ -107,12 +149,14 @@ vendor path previously caused a hardware reset.
 Install the verification helpers under `/data/local/tmp` and execute them
 through `rootc`:
 
-- `manager-verify.sh`: Manager UID, all-thread seccomp state, driver FD, and root service;
+- `manager-verify.sh`: Manager UID, all-thread seccomp state, driver FD, and root service snapshot;
 - `manager-natural-launch-test.sh`: one force-stop and launcher start;
 - `manager-stability-test.sh`: three consecutive force-stop/natural-launch cycles;
 - `ksu-live-audit.sh`: module parameters, zygote state, Manager state, and driver FDs;
 - `ksu-stale-root-cleanup.sh`: remove only old Manager root-service trees reparented to init;
-- `ksu-root-process-audit.sh`: inspect the current root process tree.
+- `ksu-root-process-audit.sh`: inspect the current root process tree;
+- `manager-binder-audit.sh`: report historical Binder failures separately from
+  the successful Manager/Cli startup path.
 
 Expected state after a correct handoff:
 
@@ -122,8 +166,12 @@ dbg_manager_setresuid >= 1
 manager_seccomp=0
 manager_bad_seccomp=0
 manager_driver_fds>=1
-root_daemons>=1
+logcat_binder_failures_in_buffer=0
+kmsg_binder_failures_since_last_read=0
 ```
+
+`root_daemons` is intentionally informational.  The root service performs the
+startup queries and exits, so a later `/proc` snapshot is often `0`.
 
 ## KPM boundary
 
@@ -141,5 +189,5 @@ inside the LKM or a rebuilt vendor kernel with that runtime included.
 - Boot-scoped only; rebuilding the chain and reloading the LKM are required after reboot.
 - KASLR slide and kernel addresses are valid only for the current boot.
 - No partition write, persistent init change, or boot-image replacement.
-- The Manager UI was verified in the running device on 2026-12-27, and a live screenshot is included above.
+- The Manager UI and Termux su path were verified in the running device on 2026-12-28, and live screenshots are included above.
 - KPM is not enabled.

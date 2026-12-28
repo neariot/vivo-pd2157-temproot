@@ -1,0 +1,18 @@
+diff --git a/security/selinux/ss/policydb.h b/security/selinux/ss/policydb.h
+--- a/security/selinux/ss/policydb.h
++++ b/security/selinux/ss/policydb.h
+@@ -247,6 +247,14 @@ struct policydb {
+ 	int mls_enabled;
+ 	int android_netlink_route;
+ 
++	/*
++	 * The PD2157 9.8.1 vmlinux reserves eight bytes before symtab:
++	 * sizeof(struct policydb) is 0x1f0 and te_avtab is at 0xf0.  The
++	 * published Vivo 4.19 source snapshot omits this ABI padding.
++	 * Keep the checks in rules.c tied to the disassembled offsets.
++	 */
++	u64 abi_reserved;
++
+ 	/* symbol tables */
+ 	struct symtab symtab[SYM_NUM];
+ #define p_commons symtab[SYM_COMMONS]

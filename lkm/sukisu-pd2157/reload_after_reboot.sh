@@ -14,16 +14,20 @@ ROOT=$(cd -- "$HERE/../.." && pwd)
 # shellcheck source=../../scripts/lib.sh
 source "$ROOT/scripts/lib.sh"
 
-STAGE=${1:-44}
+STAGE=${1:-154}
 MODULE=${2:-$HERE/kernelsu-pd2157.ko}
 MODE=${3:-load}
 
 KSU_KLN_OFFSET=${KSU_KLN_OFFSET:-0x147280}
 KSU_SYSCALL_TABLE_OFFSET=${KSU_SYSCALL_TABLE_OFFSET:-0x19808a8}
 KSU_ALLOW_SHELL=${KSU_ALLOW_SHELL:-1}
+# Full late-load init inserts ~43 1.2-second diagnostic sleeps and takes about
+# a minute; ADB_CMD_TIMEOUT's 40-second default would kill the transport while
+# the device-side insmod is still running and report a false failure.
+KSU_INSMOD_TIMEOUT=${KSU_INSMOD_TIMEOUT:-180}
 
 case "$STAGE" in
-    703|704|705|706|707|708|31|32|33|34|35|36|37|38|39|40|41|42|43|44) ;;
+    703|704|705|706|707|708|31|32|33|34|35|36|37|38|39|40|41|42|43|44|150|151|152|153|154) ;;
     *) echo "unsupported stop_at stage: $STAGE" >&2; exit 2 ;;
 esac
 case "$MODE" in
@@ -106,19 +110,25 @@ if [[ "$MODE" == --prepare ]]; then
     exit 0
 fi
 
-load_cmd="/data/local/tmp/rootc 'insmod /data/local/tmp/ksu.ko kln=$kln sys_call_table=$sys_call_table allow_shell=$KSU_ALLOW_SHELL stop_at=$STAGE tracepoint_noop=0 elevate_stage=0; echo KSU_INSMOD_RC=\$?'"
+adb_push_file "$HERE/load_after_reboot_device.sh" /data/local/tmp/ksu-load.sh >/dev/null
+adb_shell "printf 'KLN=%s\nSYSCALL_TABLE=%s\nALLOW_SHELL=%s\nSTOP_AT=%s\n' '$kln' '$sys_call_table' '$KSU_ALLOW_SHELL' '$STAGE' > /data/local/tmp/ksu-load.args" >/dev/null
+
+# Run the expansion-sensitive insmod line from a device-side file.  On the
+# win-wb transport a literal $? in the adb argument is expanded by PowerShell
+# to True before adb receives it; rootc -f keeps all expansion in Android sh.
 set +e
-load_output=$(adb_shell "$load_cmd" 2>&1)
-load_rc=$?
+load_output=$(ADB_CMD_TIMEOUT="$KSU_INSMOD_TIMEOUT" adb_shell '/data/local/tmp/rootc -f /data/local/tmp/ksu-load.sh' 2>&1)
+load_transport_rc=$?
 set -e
 printf '%s\n' "$load_output"
-if [[ "$load_rc" -ne 0 ]] || ! printf '%s\n' "$load_output" | grep -q 'KSU_INSMOD_RC=0'; then
+echo "insmod_transport_rc=$load_transport_rc"
+if ! printf '%s\n' "$load_output" | grep -q 'KSU_INSMOD_RC=0'; then
     echo "insmod did not report success" >&2
     exit 1
 fi
 
 boot_after=$(adb_shell 'cat /proc/sys/kernel/random/boot_id' | tr -d '\r')
-progress=$(adb_shell '/data/local/tmp/rootc cat /sys/module/kernelsu/parameters/init_stage' | tr -d '\r')
+progress=$(adb_shell "/data/local/tmp/rootc 'cat /sys/module/kernelsu/parameters/init_stage'" | tr -d '\r')
 module_line=$(adb_shell 'grep kernelsu /proc/modules' | tr -d '\r')
 
 echo "boot_after=$boot_after"

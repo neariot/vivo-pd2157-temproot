@@ -60,6 +60,8 @@ OUT=$HERE/out
 rm -rf "$OUT"
 mkdir -p "$OUT"
 TREE_OUT=$OUT/tree
+KERNEL_OUT=$OUT/kernel
+KSEC_OUT=$KERNEL_OUT/security/selinux
 
 # ---- stage: copy, normalise line endings (upstream checkout is CRLF), patch
 cp -r "$SUKISU_SRC/kernel" "$TREE_OUT" || exit 1
@@ -70,6 +72,17 @@ for p in "$HERE"/patches/*.patch; do
 done
 cp -r "$HERE/overrides/." "$TREE_OUT/" || exit 1
 TREE_OUT_W=$(W "$TREE_OUT")
+
+# The published Vivo SELinux headers are eight bytes narrower than the
+# policydb embedded in the device vmlinux.  Patch a throw-away copy so every
+# translation unit sees the same device ABI.
+mkdir -p "$KERNEL_OUT/security"
+cp -r "$TREE/security/selinux" "$KSEC_OUT" || exit 1
+for p in "$HERE"/kernel-patches/*.patch; do
+	echo "applying kernel $(basename "$p")"
+	patch -p1 -d "$KERNEL_OUT" --batch --forward < "$p" || exit 1
+done
+KSEC_OUT_W=$(W "$KSEC_OUT")
 
 # Same source set as kernel/Kbuild at v3.0.0, arm64 branch, CONFIG_KPM off,
 # manager on, preinit off (no usr/include in kheaders; late-load never runs it).
@@ -108,8 +121,8 @@ INCS=(
 	"-I$TREE_OUT_W"
 	"-I$TREE_OUT_W/include"
 	"-I$SRC_W"
-	"-I$TREE_W/security/selinux"
-	"-I$TREE_W/security/selinux/include"
+	"-I$KSEC_OUT_W"
+	"-I$KSEC_OUT_W/include"
 )
 
 CFLAGS=(

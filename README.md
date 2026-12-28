@@ -12,7 +12,7 @@ Linux 4.19.152-perf+** 的可复现临时 root 与 Ubuntu 24.04 chroot 工具集
   permissive；
 - `rootsockd` 在 `127.0.0.1:39001` 提供带 token 的命令通道，`rootc` 是
   设备内客户端，`vroot` 是经 `adb forward` 的主机端客户端；
-- SukiSU-Nova LKM 完成 stage-44 初始化后，Manager 获得 `[ksu_driver]`，
+- SukiSU-Nova LKM 完成 stage-154 初始化后，Manager 获得 `[ksu_driver]`，
   清除 seccomp 过滤器并建立 root 服务；
 - chroot 内的 OpenSSH 监听 2222，重启前可重复使用，重启后需要重跑链路。
 
@@ -24,9 +24,9 @@ Linux 4.19.152-perf+** 的可复现临时 root 与 Ubuntu 24.04 chroot 工具集
 - 设备：`vivo PD2157 / V2157A`，Android 14，`PD2157_A_9.8.1`
 - 内核：`4.19.152-perf+`，AArch64
 - 结果：uid 0、`u:r:kernel:s0`、`CapEff=0000003fffffffff`
-- SukiSU Nova：`Live`、`init_stage=44`、SELinux Enforcing；Manager 界面显示
-  `工作中 / Built-in / 越狱模式`，进程持有 `[ksu_driver]` 且所有线程
-  `Seccomp: 0`
+- SukiSU Nova：`Live`、`init_stage=154`、SELinux Enforcing；Manager 首页与
+  超级用户页面均正常加载，进程持有 `[ksu_driver]` 且所有线程 `Seccomp: 0`，
+  连续三次 force-stop/自然启动通过；Termux `ksu-su` 10/10 成功
 - chroot：Ubuntu 24.04 arm64，toybox `mount/chroot`，OpenSSH 22 端口
 - 空闲状态：park 后整机 idle 约 95%，GhostLock 进程不继续空转
 - 所有 KASLR slide、victim/cred 地址和 permissive-map node 都是 **boot
@@ -138,14 +138,14 @@ adb shell /data/local/tmp/rootc 'id'
 GhostLock 恢复出 `rootc` 后，可以加载与本次内核匹配的 LKM：
 
 ```bash
-bash lkm/sukisu-pd2157/reload_after_reboot.sh 44 \
+bash lkm/sukisu-pd2157/reload_after_reboot.sh 154 \
   lkm/sukisu-pd2157/kernelsu-pd2157.ko --dry-run
-bash lkm/sukisu-pd2157/reload_after_reboot.sh 44 \
+bash lkm/sukisu-pd2157/reload_after_reboot.sh 154 \
   lkm/sukisu-pd2157/kernelsu-pd2157.ko
 ```
 
 加载脚本从本次 `perf_slide` 计算 `kln` 和 `sys_call_table`，上传并校验模块
-SHA-256，通过 `rootc` 执行 `insmod`，最后确认 boot ID 未变化、stage 为 44、
+SHA-256，通过 `rootc` 执行 `insmod`，最后确认 boot ID 未变化、stage 为 154、
 `/proc/modules` 状态为 `Live`。脚本不重启设备，也不调用 `rmmod`。
 
 兼容层补充了 vendor 4.19 缺失的 Manager `setresuid` 回调：当 Manager 切换到
@@ -156,6 +156,11 @@ SHA-256，通过 `rootc` 执行 `insmod`，最后确认 boot ID 未变化、stag
 adb shell /data/local/tmp/rootc -f /data/local/tmp/manager-verify.sh
 adb shell /data/local/tmp/rootc -f /data/local/tmp/manager-stability-test.sh
 ```
+
+仓库中的 LKM 补上了 `kernel <-> system_server` 与
+`kernel <-> servicemanager` 的最小 Binder 规则；当前 boot 已验证 5/5
+规则插入；logcat 无 `FAILED BINDER TRANSACTION`/`DeadSystemException`，
+`/proc/kmsg` 无 `BR_FAILED_REPLY` 或权限失败。
 
 ## Ubuntu 24.04 chroot
 

@@ -4,6 +4,7 @@
 #include <linux/types.h>
 #include <linux/version.h>
 #include <linux/lockdep.h>
+#include <linux/flex_array.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 
@@ -29,6 +30,17 @@ extern void ksu_mark_progress(int n);
 
 #define ALL NULL
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 7, 0)
+_Static_assert(sizeof(struct policydb) == 0x1f0,
+	       "PD2157 policydb ABI size changed from the device image");
+_Static_assert(offsetof(struct policydb, te_avtab) == 0xf0,
+	       "PD2157 policydb.te_avtab offset changed from the device image");
+_Static_assert(offsetof(struct selinux_ss, policy_rwlock) == 0x1f8,
+	       "PD2157 selinux_ss.policy_rwlock offset changed from the device image");
+_Static_assert(offsetof(struct selinux_ss, latest_granting) == 0x200,
+	       "PD2157 selinux_ss.latest_granting offset changed from the device image");
+#endif
+
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
 extern int avc_ss_reset(u32 seqno);
 #else
@@ -50,14 +62,280 @@ static void reset_avc_cache(u32 seqno)
     selinux_xfrm_notify_policyload();
 }
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 7, 0)
+/*
+ * The 4.19 SELinux policy lock is an irq-safe spinlock.  avtab_insert_nonunique()
+ * allocates from a slab cache with GFP_KERNEL, so it must not run while that
+ * lock is held.  Build the one new avtab node in a throw-away policydb first,
+ * then splice that already-allocated node into the live avtab under the lock.
+ */
+static u32 ksu_avtab_hash_419(const struct avtab_key *keyp, u32 mask)
+{
+    static const u32 c1 = 0xcc9e2d51;
+    static const u32 c2 = 0x1b873593;
+    u32 hash = 0;
+
+#define ksu_avtab_mix_419(input)                         \
+    do {                                                 \
+        u32 v = (input);                                 \
+        v *= c1;                                         \
+        v = (v << 15) | (v >> 17);                       \
+        v *= c2;                                         \
+        hash ^= v;                                       \
+        hash = (hash << 13) | (hash >> 19);              \
+        hash = hash * 5 + 0xe6546b64U;                   \
+    } while (0)
+
+    ksu_avtab_mix_419(keyp->target_class);
+    ksu_avtab_mix_419(keyp->target_type);
+    ksu_avtab_mix_419(keyp->source_type);
+#undef ksu_avtab_mix_419
+
+    hash ^= hash >> 16;
+    hash *= 0x85ebca6bU;
+    hash ^= hash >> 13;
+    hash *= 0xc2b2ae35U;
+    hash ^= hash >> 16;
+    return hash & mask;
+}
+
+/* Return the next node before which @key belongs in the bucket. */
+static struct avtab_node *ksu_avtab_insert_pos_419(struct avtab *tab, u32 bucket,
+                                                  const struct avtab_key *key,
+                                                  struct avtab_node **prev)
+{
+    struct avtab_node *cur;
+    u16 specified = key->specified & ~(AVTAB_ENABLED | AVTAB_ENABLED_OLD);
+
+    *prev = NULL;
+    for (cur = flex_array_get_ptr(tab->htable, bucket); cur;
+         *prev = cur, cur = cur->next) {
+        if (key->source_type == cur->key.source_type &&
+            key->target_type == cur->key.target_type &&
+            key->target_class == cur->key.target_class &&
+            (specified & cur->key.specified))
+            break;
+        if (key->source_type < cur->key.source_type)
+            break;
+        if (key->source_type == cur->key.source_type &&
+            key->target_type < cur->key.target_type)
+            break;
+        if (key->source_type == cur->key.source_type &&
+            key->target_type == cur->key.target_type &&
+            key->target_class < cur->key.target_class)
+            break;
+    }
+    return cur;
+}
+
+static u32 ksu_apply_binder_rule_419(struct selinux_ss *ss,
+                                     const char *source, const char *target)
+{
+    struct policydb shadow;
+    struct avtab_node *prepared, *cur, *prev;
+    struct avtab_key key;
+    u32 delta, bucket, seqno = 0;
+    bool changed = false, inserted = false, matched = false;
+    int ret;
+
+    memset(&shadow, 0, sizeof(shadow));
+    shadow = ss->policydb;
+    memset(&shadow.te_avtab, 0, sizeof(shadow.te_avtab));
+    ret = avtab_alloc(&shadow.te_avtab, 1);
+    if (ret) {
+        pr_err("KernelSU: 4.19 policy staging: avtab_alloc failed: %d\n", ret);
+        return 0;
+    }
+
+    if (!ksu_allow(&shadow, source, target, "binder", "call") ||
+        !ksu_allow(&shadow, source, target, "binder", "transfer")) {
+        pr_err("KernelSU: 4.19 policy staging failed to resolve %s -> %s binder rule\n",
+               source, target);
+        avtab_destroy(&shadow.te_avtab);
+        return 0;
+    }
+
+    /*
+     * avtab_alloc(..., 1) creates two buckets (nslot == 2, mask == 1), and
+     * avtab_insert_nonunique() puts the staged node in the bucket chosen by
+     * avtab_hash().  It is therefore not necessarily bucket 0; walk the whole
+     * table and require exactly one node.
+     */
+    prepared = NULL;
+    for (bucket = 0; bucket < shadow.te_avtab.nslot; bucket++) {
+        struct avtab_node *node;
+
+        for (node = flex_array_get_ptr(shadow.te_avtab.htable, bucket); node;
+             node = node->next) {
+            if (prepared) {
+                pr_err("KernelSU: 4.19 policy staging produced multiple avtab nodes\n");
+                avtab_destroy(&shadow.te_avtab);
+                return 0;
+            }
+            prepared = node;
+        }
+    }
+    if (!prepared || shadow.te_avtab.nel != 1) {
+        pr_err("KernelSU: 4.19 policy staging produced %u node(s), expected 1\n",
+               shadow.te_avtab.nel);
+        avtab_destroy(&shadow.te_avtab);
+        return 0;
+    }
+
+    /* Catch a silent staging mismatch before taking the live policydb lock. */
+    {
+        struct type_datum *src = hashtab_search(shadow.p_types.table, source);
+        struct type_datum *tgt = hashtab_search(shadow.p_types.table, target);
+        struct class_datum *cls = hashtab_search(shadow.p_classes.table, "binder");
+        struct perm_datum *p_call = NULL, *p_xfer = NULL;
+        u32 want;
+
+        if (cls) {
+            p_call = hashtab_search(cls->permissions.table, "call");
+            if (!p_call && cls->comdatum)
+                p_call = hashtab_search(cls->comdatum->permissions.table, "call");
+            p_xfer = hashtab_search(cls->permissions.table, "transfer");
+            if (!p_xfer && cls->comdatum)
+                p_xfer = hashtab_search(cls->comdatum->permissions.table, "transfer");
+        }
+        if (!src || !tgt || !cls || !p_call || !p_xfer) {
+            pr_err("KernelSU: 4.19 policy staging: expected symbols missing\n");
+            avtab_destroy(&shadow.te_avtab);
+            return 0;
+        }
+        want = (1U << (p_call->value - 1)) | (1U << (p_xfer->value - 1));
+        if (prepared->key.source_type != src->value ||
+            prepared->key.target_type != tgt->value ||
+            prepared->key.target_class != cls->value ||
+            !(prepared->key.specified & AVTAB_ALLOWED) ||
+            (prepared->datum.u.data & want) != want) {
+            pr_err("KernelSU: 4.19 policy staging mismatch key=%u/%u/%u spec=%x data=%x want=%x\n",
+                   prepared->key.source_type, prepared->key.target_type,
+                   prepared->key.target_class, prepared->key.specified,
+                   prepared->datum.u.data, want);
+            avtab_destroy(&shadow.te_avtab);
+            return 0;
+        }
+    }
+
+    delta = shadow.len - ss->policydb.len;
+    key = prepared->key;
+
+    write_lock_irq(&ss->policy_rwlock);
+    bucket = ksu_avtab_hash_419(&key, ss->policydb.te_avtab.mask);
+    cur = ksu_avtab_insert_pos_419(&ss->policydb.te_avtab, bucket, &key, &prev);
+    if (cur && cur->key.source_type == key.source_type &&
+        cur->key.target_type == key.target_type &&
+        cur->key.target_class == key.target_class &&
+        (cur->key.specified & key.specified)) {
+        u32 old = cur->datum.u.data;
+
+        matched = true;
+        cur->datum.u.data |= prepared->datum.u.data;
+        changed = cur->datum.u.data != old;
+    } else {
+        prepared->next = cur;
+        if (prev) {
+            prev->next = prepared;
+            ret = 0;
+        } else {
+            /* The policy was preallocated at boot, but a sparse bucket may
+             * still need one page.  GFP_ATOMIC keeps this path lock-safe. */
+            ret = flex_array_put_ptr(ss->policydb.te_avtab.htable,
+                                     bucket, prepared, GFP_ATOMIC);
+        }
+        if (!ret) {
+            ss->policydb.te_avtab.nel++;
+            ss->policydb.len += delta;
+            changed = true;
+            inserted = true;
+        } else {
+            pr_err("KernelSU: 4.19 policy insert failed: %d\n", ret);
+        }
+    }
+    /* Even an equal node is re-asserted: bumping the sequence forces 154's
+     * avc_ss_reset() path to invalidate any cached denial for this pair. */
+    if (changed || matched)
+        seqno = ++ss->latest_granting;
+    write_unlock_irq(&ss->policy_rwlock);
+
+    if (inserted) {
+        /* The live node must outlive the temporary avtab that allocated it. */
+        flex_array_free(shadow.te_avtab.htable);
+    } else {
+        avtab_destroy(&shadow.te_avtab);
+    }
+    if (changed || matched)
+        pr_info("KernelSU: 4.19 binder policy %s -> %s staged (%s), seqno=%u\n",
+                source, target,
+                inserted ? "inserted" : (changed ? "updated" : "already-present"),
+                seqno);
+    return seqno;
+}
+
+static const struct {
+    const char *source;
+    const char *target;
+} ksu_binder_rules_419[] = {
+    /* Manager UI -> short-lived KsuService running in u:r:kernel:s0. */
+    { "untrusted_app", "kernel" },
+    /* KsuService uses PackageManager and system services over Binder. */
+    { "kernel", "system_server" },
+    { "system_server", "kernel" },
+    /* ServiceManager lookup and its synchronous replies. */
+    { "kernel", "servicemanager" },
+    { "servicemanager", "kernel" },
+};
+#endif
+
 void apply_kernelsu_rules()
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
     struct selinux_policy *pol, *old_pol;
 #endif
     struct policydb *db;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 7, 0)
+    struct selinux_ss *ss;
+    u32 seqno, latest_seqno = 0;
+    unsigned int i, applied = 0;
+#endif
     RSTEP(100);
-    return; /* PD1950 diagnostic: bypass hanging live-policy mutation */
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 7, 0)
+    /*
+     * The 4.19 module keeps the root service in u:r:kernel:s0.  The
+     * upstream full-policy pass adds new types and can stall on this
+     * vendor policydb, so apply only the minimal Binder call/transfer pairs
+     * needed by Manager, its kernel-domain root service, system_server, and
+     * servicemanager.
+     */
+    ksu_mark_progress(150);
+    if (stop_at == 150)
+        return;
+
+    ss = selinux_state.ss;
+    for (i = 0; i < ARRAY_SIZE(ksu_binder_rules_419); i++) {
+        seqno = ksu_apply_binder_rule_419(ss, ksu_binder_rules_419[i].source,
+                                          ksu_binder_rules_419[i].target);
+        if (seqno) {
+            latest_seqno = seqno;
+            applied++;
+        } else {
+            pr_warn("failed to add %s -> %s binder call/transfer\n",
+                    ksu_binder_rules_419[i].source,
+                    ksu_binder_rules_419[i].target);
+        }
+    }
+    pr_info("KernelSU: 4.19 binder policy applied %u/%u rules\n",
+            applied, (unsigned int)ARRAY_SIZE(ksu_binder_rules_419));
+    ksu_mark_progress(153);
+    if (stop_at == 153)
+        return;
+    if (latest_seqno)
+        reset_avc_cache(latest_seqno);
+    ksu_mark_progress(154);
+    return;
+#endif
 
     if (!getenforce()) {
         pr_info("SELinux permissive or disabled, apply rules!\n");
